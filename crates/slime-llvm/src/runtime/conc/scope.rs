@@ -6,8 +6,6 @@ use slime_mir::{Function, MirIntrinsic, Module};
 
 use crate::emit::{abi, llvm_type, llvm_type_size_align, CodegenOptions, Target};
 
-use super::module_uses_task_deadlines;
-
 // Wasm executes tasks inline. An occupied lock here means the current
 // callback would borrow its own payload mutably for a second time.
 // Header layout (32 bytes): { ptr raw_lock (0), i64 holder_tid (8), i64 poison_code (16), i64 poison_meta (24) }.
@@ -223,20 +221,18 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  store i32 0, ptr %s, align 4");
                 let _ = writeln!(out, "  %h = ptrtoint ptr %s to i64");
                 let _ = writeln!(out, "  ret i64 %h");
-            } else if module_uses_task_deadlines(m) {
-                let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
-                let _ = writeln!(out, "  %raw = call ptr @slime_task_scope_create_closed(ptr %pool)");
-                let _ = writeln!(out, "  %wrap = call ptr @__slime_alloc(i64 40)");
-                let _ = writeln!(out, "  store ptr %raw, ptr %wrap, align 8");
-                for off in [8, 16, 24, 32] {
-                    let _ = writeln!(out, "  %z{off} = getelementptr i8, ptr %wrap, i64 {off}");
-                    let _ = writeln!(out, "  store i64 0, ptr %z{off}, align 8");
-                }
-                let _ = writeln!(out, "  %h = ptrtoint ptr %wrap to i64");
-                let _ = writeln!(out, "  ret i64 %h");
             } else {
+                let _ = writeln!(out, "  br label %chk_cur");
+                let _ = writeln!(out, "chk_cur:");
+                let _ = writeln!(out, "  %s_cur = call ptr @slime_task_scope_create_closed(ptr null)");
+                let _ = writeln!(out, "  %has_cur = icmp ne ptr %s_cur, null");
+                let _ = writeln!(out, "  br i1 %has_cur, label %ok, label %def_pool");
+                let _ = writeln!(out, "def_pool:");
                 let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
-                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create_closed(ptr %pool)");
+                let _ = writeln!(out, "  %s_def = call ptr @slime_task_scope_create_closed(ptr %pool)");
+                let _ = writeln!(out, "  br label %ok");
+                let _ = writeln!(out, "ok:");
+                let _ = writeln!(out, "  %s = phi ptr [ %s_cur, %chk_cur ], [ %s_def, %def_pool ]");
                 let _ = writeln!(out, "  %h = ptrtoint ptr %s to i64");
                 let _ = writeln!(out, "  ret i64 %h");
             }
@@ -258,12 +254,7 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  br label %done");
                 let _ = writeln!(out, "done:");
             } else if !is_wasm {
-                if module_uses_task_deadlines(m) {
-                    let _ = writeln!(out, "  %wrap = inttoptr i64 %p0 to ptr");
-                    let _ = writeln!(out, "  %s = load ptr, ptr %wrap, align 8");
-                } else {
-                    let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
-                }
+                let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
                 let _ = writeln!(out, "  br i1 %p2, label %running, label %live");
                 let _ = writeln!(out, "running:");
                 let _ = writeln!(out, "  %set = call i1 @slime_task_scope_set_running_limit(ptr %s, i64 %p1)");
@@ -283,57 +274,16 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
                 let _ = writeln!(out, "  unreachable");
             } else {
-                let _ = writeln!(out, "  %wrap = inttoptr i64 %p0 to ptr");
-                let _ = writeln!(out, "  %is_null = icmp eq ptr %wrap, null");
-                let _ = writeln!(out, "  br i1 %is_null, label %trap_stale, label %chk_dup");
+                let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
+                let _ = writeln!(out, "  %is_null = icmp eq ptr %s, null");
+                let _ = writeln!(out, "  br i1 %is_null, label %trap_stale, label %arm");
                 let _ = writeln!(out, "trap_stale:");
                 let _ = writeln!(out, "  call void @__slime_trap(i32 4)");
                 let _ = writeln!(out, "  unreachable");
-                let _ = writeln!(out, "chk_dup:");
-                let _ = writeln!(out, "  %ws_p = getelementptr i8, ptr %wrap, i64 16");
-                let _ = writeln!(out, "  %prev_ws = load ptr, ptr %ws_p, align 8");
-                let _ = writeln!(out, "  %to_p = getelementptr i8, ptr %wrap, i64 32");
-                let _ = writeln!(out, "  %prev_to = load atomic i64, ptr %to_p acquire, align 8");
-                let _ = writeln!(out, "  %has_ws = icmp ne ptr %prev_ws, null");
-                let _ = writeln!(out, "  %has_to = icmp ne i64 %prev_to, 0");
-                let _ = writeln!(out, "  %is_dup = or i1 %has_ws, %has_to");
-                let _ = writeln!(out, "  br i1 %is_dup, label %trap_dup, label %chk_now");
-                let _ = writeln!(out, "trap_dup:");
-                let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
-                let _ = writeln!(out, "  unreachable");
-                let _ = writeln!(out, "chk_now:");
-                let _ = writeln!(out, "  %now = call i64 @slime_monotonic_now_ns()");
-                let _ = writeln!(out, "  %expired = icmp ule i64 %p1, %now");
-                let _ = writeln!(out, "  br i1 %expired, label %fire_now, label %arm");
-                let _ = writeln!(out, "fire_now:");
-                let _ = writeln!(out, "  store atomic i64 1, ptr %to_p release, align 8");
-                let _ = writeln!(out, "  %raw_s = load ptr, ptr %wrap, align 8");
-                let _ = writeln!(out, "  call void @slime_task_scope_set_dl(ptr %raw_s, i64 %p1, i1 true)");
-                let _ = writeln!(out, "  call void @slime_task_scope_cancel_all(ptr %raw_s)");
-                let _ = writeln!(out, "  br label %done");
                 let _ = writeln!(out, "arm:");
-                let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
-                let _ = writeln!(out, "  %ch = call ptr @slime_chan_create_rendezvous(ptr %pool, i64 8, ptr @__slime_tlabel)");
-                let _ = writeln!(out, "  %ws = call ptr @slime_task_scope_create(ptr %pool)");
-                let _ = writeln!(out, "  %wctx = call ptr @__slime_alloc(i64 16)");
-                let _ = writeln!(out, "  store ptr %wrap, ptr %wctx, align 8");
-                let _ = writeln!(out, "  %dlp = getelementptr i8, ptr %wctx, i64 8");
-                let _ = writeln!(out, "  store i64 %p1, ptr %dlp, align 8");
-                let _ = writeln!(out, "  %ch_p = getelementptr i8, ptr %wrap, i64 8");
-                let _ = writeln!(out, "  store ptr %ch, ptr %ch_p, align 8");
-                let _ = writeln!(out, "  store ptr %ws, ptr %ws_p, align 8");
-                let _ = writeln!(out, "  %wc_p = getelementptr i8, ptr %wrap, i64 24");
-                let _ = writeln!(out, "  store ptr %wctx, ptr %wc_p, align 8");
-                let _ = writeln!(out, "  %raw_s_arm = load ptr, ptr %wrap, align 8");
-                let _ = writeln!(out, "  call void @slime_task_scope_set_dl(ptr %raw_s_arm, i64 %p1, i1 false)");
-                let _ = writeln!(out, "  %tid = call i64 @slime_task_scope_spawn_fiber(ptr %ws, i32 0, ptr @__slime_tlabel, ptr @__slime_scope_dl_watch, ptr %wctx)");
-                let _ = writeln!(out, "  %sp_ok = icmp ne i64 %tid, 0");
-                let _ = writeln!(out, "  br i1 %sp_ok, label %done, label %sp_fail");
-                let _ = writeln!(out, "sp_fail:");
-                let _ = writeln!(out, "  call void @slime_task_scope_destroy(ptr %ws)");
-                let _ = writeln!(out, "  call void @slime_chan_destroy(ptr %ch)");
-                let _ = writeln!(out, "  call void @__slime_free(ptr %wctx)");
-                let _ = writeln!(out, "  store ptr null, ptr %ws_p, align 8");
+                let _ = writeln!(out, "  %ok = call i1 @slime_task_scope_arm_deadline(ptr %s, i64 %p1)");
+                let _ = writeln!(out, "  br i1 %ok, label %done, label %trap_bad");
+                let _ = writeln!(out, "trap_bad:");
                 let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
                 let _ = writeln!(out, "  unreachable");
                 let _ = writeln!(out, "done:");
@@ -352,12 +302,7 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  call void @__slime_trap(i32 4)");
                 let _ = writeln!(out, "  unreachable");
                 let _ = writeln!(out, "do_cancel:");
-                if module_uses_task_deadlines(m) {
-                    let _ = writeln!(out, "  %s = load ptr, ptr %hptr, align 8");
-                    let _ = writeln!(out, "  call void @slime_task_scope_cancel_all(ptr %s)");
-                } else {
-                    let _ = writeln!(out, "  call void @slime_task_scope_cancel_all(ptr %hptr)");
-                }
+                let _ = writeln!(out, "  call void @slime_task_scope_cancel_all(ptr %hptr)");
             }
             let _ = writeln!(out, "  ret void");
         }
@@ -374,17 +319,6 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  ret i64 %v");
             } else if is_wasm {
                 let _ = writeln!(out, "  ret i64 0");
-            } else if module_uses_task_deadlines(m) {
-                let _ = writeln!(out, "  %h = inttoptr i64 %p0 to ptr");
-                let _ = writeln!(out, "  %is_z = icmp eq ptr %h, null");
-                let _ = writeln!(out, "  br i1 %is_z, label %call_stat, label %unwrap");
-                let _ = writeln!(out, "unwrap:");
-                let _ = writeln!(out, "  %raw = load ptr, ptr %h, align 8");
-                let _ = writeln!(out, "  br label %call_stat");
-                let _ = writeln!(out, "call_stat:");
-                let _ = writeln!(out, "  %s = phi ptr [ null, %read ], [ %raw, %unwrap ]");
-                let _ = writeln!(out, "  %v = call i64 @slime_task_scope_stat(ptr %s, i64 %p1)");
-                let _ = writeln!(out, "  ret i64 %v");
             } else {
                 let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
                 let _ = writeln!(out, "  %v = call i64 @slime_task_scope_stat(ptr %s, i64 %p1)");
@@ -424,12 +358,7 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "done:");
                 let _ = writeln!(out, "  ret i64 1");
             } else {
-                if module_uses_task_deadlines(m) {
-                    let _ = writeln!(out, "  %wrap = inttoptr i64 %p0 to ptr");
-                    let _ = writeln!(out, "  %s = load ptr, ptr %wrap, align 8");
-                } else {
-                    let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
-                }
+                let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
                 let _ = writeln!(out, "  %cp = inttoptr i64 %p1 to ptr");
                 let native_bytes = workers.coro.and_then(|p| p.root_frame_bytes(*task_fn));
                 if let Some(frame_bytes) = native_bytes {
@@ -463,46 +392,18 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  %rc = load i32, ptr %s, align 4");
                 let _ = writeln!(out, "  call void @__slime_free(ptr %s)");
                 let _ = writeln!(out, "  ret i32 %rc");
-            } else if module_uses_task_deadlines(m) {
-                let _ = writeln!(out, "  %wrap = inttoptr i64 %p0 to ptr");
-                let _ = writeln!(out, "  %s = load ptr, ptr %wrap, align 8");
-                let _ = writeln!(out, "  %tt = alloca i64, align 8");
-                let _ = writeln!(out, "  %tm = alloca ptr, align 8");
-                let _ = writeln!(out, "  %st = call i32 @slime_task_scope_join_all(ptr %s, ptr %tt, ptr %tm, ptr null)");
-                let _ = writeln!(out, "  %ws_p = getelementptr i8, ptr %wrap, i64 16");
-                let _ = writeln!(out, "  %ws = load ptr, ptr %ws_p, align 8");
-                let _ = writeln!(out, "  %has_ws = icmp ne ptr %ws, null");
-                let _ = writeln!(out, "  br i1 %has_ws, label %join_watch, label %finish");
-                let _ = writeln!(out, "join_watch:");
-                let _ = writeln!(out, "  %ch_p = getelementptr i8, ptr %wrap, i64 8");
-                let _ = writeln!(out, "  %ch = load ptr, ptr %ch_p, align 8");
-                let _ = writeln!(out, "  call void @slime_chan_close(ptr %ch, i64 0)");
-                let _ = writeln!(out, "  %wtt = alloca i64, align 8");
-                let _ = writeln!(out, "  %wtm = alloca ptr, align 8");
-                let _ = writeln!(out, "  call i32 @slime_task_scope_join_all(ptr %ws, ptr %wtt, ptr %wtm, ptr null)");
-                let _ = writeln!(out, "  call void @slime_task_scope_destroy(ptr %ws)");
-                let _ = writeln!(out, "  call void @slime_chan_destroy(ptr %ch)");
-                let _ = writeln!(out, "  %wc_p = getelementptr i8, ptr %wrap, i64 24");
-                let _ = writeln!(out, "  %wc = load ptr, ptr %wc_p, align 8");
-                let _ = writeln!(out, "  call void @__slime_free(ptr %wc)");
-                let _ = writeln!(out, "  br label %finish");
-                let _ = writeln!(out, "finish:");
-                let _ = writeln!(out, "  %to_p = getelementptr i8, ptr %wrap, i64 32");
-                let _ = writeln!(out, "  %to = load atomic i64, ptr %to_p acquire, align 8");
-                let _ = writeln!(out, "  call void @slime_task_scope_destroy(ptr %s)");
-                let _ = writeln!(out, "  call void @__slime_free(ptr %wrap)");
-                let _ = writeln!(out, "  %st_nz = icmp ne i32 %st, 0");
-                let _ = writeln!(out, "  %to_b = icmp ne i64 %to, 0");
-                let _ = writeln!(out, "  %to_rc = select i1 %to_b, i32 3, i32 0");
-                let _ = writeln!(out, "  %out_rc = select i1 %st_nz, i32 %st, i32 %to_rc");
-                let _ = writeln!(out, "  ret i32 %out_rc");
             } else {
                 let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
                 let _ = writeln!(out, "  %tt = alloca i64, align 8");
                 let _ = writeln!(out, "  %tm = alloca ptr, align 8");
                 let _ = writeln!(out, "  %st = call i32 @slime_task_scope_join_all(ptr %s, ptr %tt, ptr %tm, ptr null)");
+                let _ = writeln!(out, "  %to = call i64 @slime_task_scope_stat(ptr %s, i64 5)");
                 let _ = writeln!(out, "  call void @slime_task_scope_destroy(ptr %s)");
-                let _ = writeln!(out, "  ret i32 %st");
+                let _ = writeln!(out, "  %st_z = icmp eq i32 %st, 0");
+                let _ = writeln!(out, "  %to_b = icmp ne i64 %to, 0");
+                let _ = writeln!(out, "  %ret_to = and i1 %st_z, %to_b");
+                let _ = writeln!(out, "  %out_rc = select i1 %ret_to, i32 3, i32 %st");
+                let _ = writeln!(out, "  ret i32 %out_rc");
             }
         }
         MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {

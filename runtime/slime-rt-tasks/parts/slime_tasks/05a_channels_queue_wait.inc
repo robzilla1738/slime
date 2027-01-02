@@ -424,6 +424,17 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
     slime_chan_t *batch[64];
     uint64_t scan_min = UINT64_MAX;
     st_mutex_lock(&pool->mu);
+    for (slime_task_scope_t *s = pool->dl_scopes; s;) {
+        slime_task_scope_t *next = s->dl_next;
+        if (s->deadline_ns <= now_ns) {
+            scope_dl_unlink_locked(s);
+            s->timed_out = true;
+            cancel_scope_tasks_locked(pool, s);
+        } else if (s->deadline_ns < scan_min) {
+            scan_min = s->deadline_ns;
+        }
+        s = next;
+    }
     atomic_fetch_add_explicit(&pool->timer_scan_active, 1, memory_order_seq_cst);
     uint64_t start_epoch = pool->timer_epoch;
     uint64_t last_id = pool->next_sync_id;

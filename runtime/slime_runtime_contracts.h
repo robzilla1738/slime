@@ -1040,6 +1040,42 @@ SLIME_RT_CONTRACT(
 )
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
+    bool,
+    slime_task_scope_arm_deadline,
+    (slime_task_scope_t *scope, uint64_t deadline_ns),
+    "scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)",
+    "returns true when armed or expired immediately, false on invalid scope, duplicate deadline, zero deadline, or poller init failure; never unwinds",
+    "any thread (pool internal mutex); destroy scope only after join_all or poll_join >= 0"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    int,
+    slime_task_scope_poll_spawn,
+    (slime_task_scope_t *scope, slime_task_id_t waiter_tid, uint32_t frame_bytes, const char *call_site, slime_task_step_fn step, void *task_ctx, void (*discard)(void *), bool use_fiber, slime_task_id_t *out_tid),
+    "scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); call_site=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); task_ctx=owned_to_callback_on_admission (on rejection or pending ownership stays with submitter; once admitted step or discard owns task_ctx exactly once); discard=callback/context retained until task completes or is discarded; out_tid=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
+    "returns 1 admitted (*out_tid set), 0 rejected/cancelled (*out_tid=0), SLIME_SCOPE_PENDING(-1) while waiting on submitters, or -4 on OOM; never unwinds",
+    "any thread (pool mutex); destroy/join on owner thread after no concurrent calls"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    int,
+    slime_task_poll_fds,
+    (slime_task_id_t tid, const int *fds, const short *events, short *out_revents, size_t count, uint64_t deadline_ns),
+    "fds=borrowed_in (read-only array of count descriptors); events=borrowed_in (read-only array of count event masks); out_revents=borrowed_out (optional caller-owned array of count revents)",
+    "returns 0 ready, SLIME_IO_PENDING(-5) armed, -2 timed out/cancelled, -3 descriptor cancelled, -1 error, or 1 unsupported platform/deterministic pool; never unwinds",
+    "owning task/fiber thread only (pool mutex then io_mu)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    void,
+    slime_task_poll_fds_cancel,
+    (slime_task_id_t tid),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; disarms and frees any pending async fd wait for tid; never unwinds",
+    "owning task/fiber thread only (pool mutex then io_mu)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
     int,
     slime_task_scope_poll_join,
     (slime_task_scope_t *scope, slime_task_id_t waiter_tid, slime_task_id_t *out_trap_task, const char **out_trap_msg),
@@ -1742,6 +1778,15 @@ SLIME_RT_CONTRACT(
     "buf=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_n=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
     "returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
     "any thread (capability provider uses pthread_once and internal locks; process startup state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_net_wait_probe,
+    (uint64_t listener, const uint64_t *conns, uint64_t conn_count, uint32_t *out_kind, uint64_t *out_stream, uint64_t *out_ready_indices, uint64_t ready_cap, uint64_t *out_ready_count, int *out_fds, short *out_events, uint64_t fds_cap, uint64_t *out_fd_count, int *out_ready_flag),
+    "conns=borrowed_in (read-only pointer to uint64_t; caller retains ownership for the call); out_kind=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_stream=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_ready_indices=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_ready_count=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_fds=borrowed_out (optional caller-owned array of descriptors); out_events=borrowed_out (optional caller-owned array of event masks); out_fd_count=borrowed_out (optional caller-owned scalar); out_ready_flag=borrowed_out (caller-owned scalar written for this call; caller keeps ownership)",
+    "returns SLIME_IO_OK(0) or SLIME_IO_ERR_* code (invalid input, stale handle, closed, io error); never unwinds",
+    "any thread (acquires slot locks internally and releases before return)"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-io",
@@ -2543,6 +2588,15 @@ SLIME_RT_CONTRACT(
     "net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); buf=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_written=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
     "returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
     "any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    slime_io_err_t,
+    slime_net_v1_wait_probe,
+    (slime_net_v1_t *net, uint64_t listener, const uint64_t *conns, size_t conn_count, uint32_t *out_kind, uint64_t *out_stream, uint64_t *out_ready_indices, size_t ready_cap, size_t *out_ready_count, int *out_fds, short *out_events, size_t fds_cap, size_t *out_fd_count, int *out_ready_flag),
+    "net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); conns=borrowed_in (read-only pointer to uint64_t; caller retains ownership for the call); out_kind=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_stream=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_ready_indices=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_ready_count=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_fds=borrowed_out (optional caller-owned array of descriptors); out_events=borrowed_out (optional caller-owned array of event masks); out_fd_count=borrowed_out (optional caller-owned scalar); out_ready_flag=borrowed_out (caller-owned scalar written for this call; caller keeps ownership)",
+    "returns SLIME_IO_OK(0) or SLIME_IO_ERR_* code (invalid input, stale handle, closed, io error); never unwinds",
+    "any thread (acquires slot locks internally and releases before return)"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-io",

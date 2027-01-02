@@ -566,9 +566,16 @@ static void scope_wake_waiters_locked(slime_task_scope_t *scope) {
         scope_wake_list_locked(scope->pool, &scope->submitters);
 }
 
-static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scope) {
+static void task_io_wait_cancel(slime_task_pool_t *pool, st_task_entry_t *e);
+static void scope_dl_unlink_locked(slime_task_scope_t *s) {
+    if (!s->dl_active) return;
+    if (s->dl_prev) s->dl_prev->dl_next = s->dl_next;
+    else if (s->pool && s->pool->dl_scopes == s) s->pool->dl_scopes = s->dl_next;
+    if (s->dl_next) s->dl_next->dl_prev = s->dl_prev;
+    s->dl_prev = s->dl_next = NULL; s->dl_active = false;
+}
+static void cancel_scope_tasks_locked(slime_task_pool_t *pool, slime_task_scope_t *scope) {
     st_wakes_t wakes = {0};
-    st_mutex_lock(&pool->mu);
     scope->cancelled = true;
     scope_wake_waiters_locked(scope);
     st_cond_broadcast(&pool->join_cv);
@@ -577,6 +584,10 @@ static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scop
         if (atomic_load_explicit(&e->status, memory_order_acquire) == ST_PARKED) stage_wake_locked(&wakes, pool, e->id);
     }
     publish_wakes_locked(&wakes, pool);
+}
+static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scope) {
+    st_mutex_lock(&pool->mu);
+    cancel_scope_tasks_locked(pool, scope);
     st_mutex_unlock(&pool->mu);
 }
 
@@ -598,7 +609,7 @@ static bool closed_deadlock_locked(slime_task_scope_t *scope) {
         !pool->slots_len || pool->parked_count != pool->slots_len) return false;
     for (size_t i = 0; i < pool->slots_cap; ++i) {
         for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
-            if (!e->scope->closed_world || e->frame.cancelled ||
+            if (!e->scope->closed_world || e->frame.cancelled || e->scope->dl_active ||
                 !internal_wait_locked(e)) return false;
         }
     }
@@ -820,19 +831,25 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
     if (cancelled) {
         st_mutex_lock(&pool->mu);
         slime_task_scope_t *ws = e->waiting_scope;
+        bool is_sub = e->waiting_submit;
+        if (is_sub) { e->waiting_scope = NULL; e->waiting_submit = false; }
         bool need_cancel = ws && !ws->cancelled;
         st_mutex_unlock(&pool->mu);
         if (ws) {
             if (need_cancel) cancel_scope_tasks(pool, ws);
-            st_mutex_lock(&pool->mu);
-            if (ws->remaining > 0) {
-                (void)scope_add_heap_waiter_locked(&ws->joiners, tid);
-                poll = SLIME_POLL_PENDING;
-            } else {
-                e->waiting_scope = NULL;
+            if (is_sub) {
                 poll = SLIME_POLL_CANCELLED;
+            } else {
+                st_mutex_lock(&pool->mu);
+                if (ws->remaining > 0) {
+                    (void)scope_add_heap_waiter_locked(&ws->joiners, tid);
+                    poll = SLIME_POLL_PENDING;
+                } else {
+                    e->waiting_scope = NULL;
+                    poll = SLIME_POLL_CANCELLED;
+                }
+                st_mutex_unlock(&pool->mu);
             }
-            st_mutex_unlock(&pool->mu);
         } else {
             poll = SLIME_POLL_CANCELLED;
         }
@@ -900,7 +917,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
             e->frame.cancelled = 1;
         }
         if (trapped || poll == SLIME_POLL_CANCELLED) {
-            run_on_cancel_lifo(pool, &e->frame);
+            slime_task_scope_t *psc = st_cur_scope; st_cur_scope = scope; run_on_cancel_lifo(pool, &e->frame); st_cur_scope = psc;
         }
         if (trapped) {
             slime_runtime_event_t ev;
@@ -950,6 +967,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
             cancel_scope_tasks(pool, scope);
         }
         bool was_cancelled = e->frame.cancelled != 0;
+        task_io_wait_cancel(pool, e);
         task_free(e);
         st_mutex_lock(&pool->mu);
         pool->retiring--;

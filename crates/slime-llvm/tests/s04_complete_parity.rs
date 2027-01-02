@@ -859,6 +859,29 @@ int main(void) {{
         slime_task_scope_destroy(sc);
         slime_chan_destroy(ch);
     }}
+    // 5. Concurrent close() on awaited stream wakes parked NetWait cleanly -> kind=3
+    {{
+        slime_task_scope_t *sc = slime_task_scope_create_closed(pool);
+        set_lst(lst); set_conn(0); set_ch(0); set_dl(UINT64_MAX);
+        assert(spawn_nw((uint64_t)(uintptr_t)sc, 0) != 0);
+        while (slime_task_scope_stat(sc, 0) > 0 && slime_task_scope_stat(sc, 1) < 1) {{}}
+        uint64_t cli = 0;
+        assert(slime_cap_net_tcp_connect(0x7f000001u, port, UINT64_MAX, &cli) == 0);
+        assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+        uint64_t srv = get_out_stream();
+        assert(get_kind() == 0 && srv != 0);
+        slime_task_scope_destroy(sc);
+
+        slime_task_scope_t *sc2 = slime_task_scope_create_closed(pool);
+        set_lst(0); set_conn(srv); set_ch(0); set_dl(UINT64_MAX);
+        assert(spawn_nw((uint64_t)(uintptr_t)sc2, 0) != 0);
+        while (slime_task_scope_stat(sc2, 0) > 0 && slime_task_scope_stat(sc2, 1) < 1) {{}}
+        assert(slime_cap_net_tcpstream_close(srv) == 0);
+        assert(slime_task_scope_join_all(sc2, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+        assert(get_kind() == 3);
+        slime_task_scope_destroy(sc2);
+        slime_cap_net_tcpstream_close(cli);
+    }}
     slime_cap_net_tcplistener_close(lst);
     slime_task_pool_stats_t st = {{0}};
     slime_task_pool_get_stats(pool, &st);

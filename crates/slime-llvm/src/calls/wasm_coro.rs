@@ -673,6 +673,9 @@ fn emit_coro_suspend_call(
 
             emit_child_drive(em, layout, &cf.ret_ty, dst, next_bb, next_state, dispatch_arms)?;
         }
+        SuspendKind::NetWait { .. } | SuspendKind::TaskSpawn { .. } => {
+            return Err(CodegenError::new("unsupported suspend kind in wasm coro lowering"));
+        }
         SuspendKind::IndirectCall(sid) => {
             let (fn_ptr, _) = em.eval_operand(callee)?;
             let sig = &em.m.func_sigs[sid.index()];
