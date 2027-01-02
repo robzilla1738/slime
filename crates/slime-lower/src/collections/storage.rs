@@ -90,6 +90,13 @@ impl MirLowerCtx<'_> {
         span: MirSpan,
     ) -> LocalId {
         let (table, ty) = self.storage_place(&b.func, table);
+        if !mutable && matches!(ty, Type::Slice { mutable: false, .. }) {
+            return if table.is_plain_local() {
+                table.local
+            } else {
+                b.value_local(Operand::Copy(table), ty, span)
+            };
+        }
         let Type::Table(id) = ty else {
             unreachable!("checked buffer")
         };

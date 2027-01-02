@@ -936,6 +936,9 @@ impl<'a> MirLowerCtx<'a> {
                     place = place.downcast(vi).field(i);
                 }
                 Step::Index(base_expr, index) => {
+                    if matches!(ty, Type::ColumnsView { .. }) {
+                        return None;
+                    }
                     let span = Self::mir_span(index.span);
                     if let Some(map_ty) = self.check.expr_types.get(&base_expr.id).cloned() {
                         let inner_map = match &map_ty {

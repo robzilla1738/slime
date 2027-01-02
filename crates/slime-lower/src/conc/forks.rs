@@ -28,6 +28,34 @@ impl MirLowerCtx<'_> {
         self.fork_capture_inner(ty, false)
     }
 
+    fn is_ro_buffer_capture(&self, ty: &Type) -> bool {
+        let inner = match ty {
+            Type::Ref { mutable: false, inner } => inner.as_ref(),
+            other => other,
+        };
+        let Type::Table(etid) = inner else { return false };
+        self.module
+            .table_types
+            .get(etid.index())
+            .is_some_and(|tdef| tdef.buffer.is_some() && self.fork_value(&tdef.elem_ty))
+    }
+
+    fn ro_columns_capture(&self, ty: &Type) -> Option<(slime_mir::ElemTypeId, usize)> {
+        let inner = match ty {
+            Type::Ref { mutable: false, inner } => inner.as_ref(),
+            other => other,
+        };
+        let Type::Columns(etid) = inner else { return None };
+        let tdef = self.module.table_types.get(etid.index())?;
+        let Type::Struct(sid) = tdef.elem_ty else { return None };
+        let fields = &self.module.structs[sid.index()].fields;
+        let cols = self.module.soa_columns_for(&tdef.elem_ty);
+        if cols.len() != fields.len() || cols.iter().any(|(_, col_ty)| !self.fork_value(col_ty)) {
+            return None;
+        }
+        Some((*etid, cols.len()))
+    }
+
     fn fork_capture_inner(&self, ty: &Type, inside_ref: bool) -> bool {
         match ty {
             Type::Slice { mutable: false, elem } => self.fork_value(elem),
@@ -44,6 +72,9 @@ impl MirLowerCtx<'_> {
                     cols.get(fi as usize)
                         .is_some_and(|(_, col_ty)| self.fork_value(col_ty))
                 })
+            }
+            other if !inside_ref && (self.is_ro_buffer_capture(other) || self.ro_columns_capture(other).is_some()) => {
+                true
             }
             Type::Ref { mutable: false, inner } if !inside_ref => {
                 self.fork_capture_inner(inner, true)
@@ -301,30 +332,80 @@ impl MirLowerCtx<'_> {
         bc.jumps(test);
         bc.cur_block = dispatch;
         let view = self.buffer_view(bc, Place::local(output), true, span);
-        let extra = vec![
-            EnvCap {
-                hl: Some(map.world),
-                ty: bc.func.locals[map.snapshot.index()].ty.clone(),
-                op: Operand::copy_local(map.snapshot),
-            },
-            EnvCap {
-                hl: None,
-                ty: bc.func.locals[view.index()].ty.clone(),
-                op: Operand::Move(Place::local(view)),
-            },
-        ];
-        let Some(env) = self.pack_locals_env(bc, &map.captures, extra, true, span) else {
+        let mut plain_captures = Vec::with_capacity(map.captures.len());
+        let mut ro_view_caps = Vec::new();
+        for &hl in &map.captures {
+            let ml = bc.locals[&hl];
+            let ty = bc.func.locals[ml.index()].ty.clone();
+            if self.is_ro_buffer_capture(&ty) {
+                let place = if matches!(ty, Type::Ref { mutable: false, .. }) {
+                    Place::local(ml).deref()
+                } else {
+                    Place::local(ml)
+                };
+                let cv = self.buffer_view(bc, place, false, span);
+                let cv_ty = bc.func.locals[cv.index()].ty.clone();
+                ro_view_caps.push(EnvCap {
+                    hl: Some(hl),
+                    ty: cv_ty,
+                    op: Operand::Move(Place::local(cv)),
+                });
+            } else if let Some((etid, ncols)) = self.ro_columns_capture(&ty) {
+                let place = if matches!(ty, Type::Ref { mutable: false, .. }) {
+                    Place::local(ml).deref()
+                } else {
+                    Place::local(ml)
+                };
+                let fields: Vec<u32> = (0..ncols as u32).collect();
+                let cv_ty = Type::ColumnsView {
+                    mutable: false,
+                    elem_type: etid,
+                    fields: fields.clone(),
+                };
+                let cv = bc.new_temp(cv_ty.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(cv),
+                    rvalue: Rvalue::ColumnsProject {
+                        columns: place,
+                        fields,
+                        mutable: false,
+                    },
+                    span,
+                });
+                ro_view_caps.push(EnvCap {
+                    hl: Some(hl),
+                    ty: cv_ty,
+                    op: Operand::Copy(Place::local(cv)),
+                });
+            } else {
+                plain_captures.push(hl);
+            }
+        }
+        let has_ro_views = !ro_view_caps.is_empty();
+        let write_field = (plain_captures.len() + ro_view_caps.len() + 1) as u32;
+        let mut extra = ro_view_caps;
+        extra.push(EnvCap {
+            hl: Some(map.world),
+            ty: bc.func.locals[map.snapshot.index()].ty.clone(),
+            op: Operand::copy_local(map.snapshot),
+        });
+        extra.push(EnvCap {
+            hl: None,
+            ty: bc.func.locals[view.index()].ty.clone(),
+            op: Operand::Move(Place::local(view)),
+        });
+        let Some(env) = self.pack_locals_env(bc, &plain_captures, extra, true, span) else {
             return;
         };
         let writes = ParWriteSpec {
-            write_fields: vec![map.captures.len() as u32 + 1],
+            write_fields: vec![write_field],
             index_base: slime_mir::ParIndexBase::Const(0),
             binder_signed_i32: false,
         };
-        let gpu_eligible_sig = self.fork_value(&bc.func.locals[map.snapshot.index()].ty)
+        let gpu_eligible_sig = !has_ro_views
+            && self.fork_value(&bc.func.locals[map.snapshot.index()].ty)
             && self.fork_value(&map.output_ty)
-            && map
-                .captures
+            && plain_captures
                 .iter()
                 .all(|hl| self.fork_value(&bc.func.locals[bc.locals[hl].index()].ty));
         let capture_meta: Vec<(HirLocal, Type, Option<slime_mir::NarrowShape>)> = if gpu_eligible_sig {
